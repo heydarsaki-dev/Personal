@@ -960,6 +960,94 @@ jobs:
           chmod 600 "$HOME/.hermes/.env"
           ~/.local/bin/hermes config check || true
 
+      # ---- Hermes Webapp (tailnet only, sign-in gated) ------------------------
+      # The gateway itself serves the Webapp (webapp.enabled) on this node's
+      # tailnet IPv4 address. That address CHANGES with every fresh node, so
+      # it is read at runtime and never hardcoded here. The bind is the tailnet
+      # IP alone (never 0.0.0.0), so the app is not reachable on the runner's
+      # public interfaces; the Cloudflare tunnel is deliberately left alone.
+      # Sign-in is mandatory: the password comes from the WEBAPP_PASSWORD
+      # secret, or is generated on the node and written to
+      # ~/.hermes/secrets/webapp-password.txt (never into the repo).
+      - name: Configure Hermes Webapp (tailnet only, sign-in gated)
+        continue-on-error: true
+        env:
+          WEBAPP_PASSWORD: ${{ secrets.WEBAPP_PASSWORD }}
+        run: |
+          set -uo pipefail
+          # The gateway runs from the default home, so the config the gateway
+          # reads is the default home's config.yaml.
+          export HERMES_HOME="$HOME/.hermes"
+          HERMES="$HOME/.local/bin/hermes"
+          PW_FILE="$HOME/.hermes/secrets/webapp-password.txt"
+
+          # (a) the tailnet must be up before it has an address to bind
+          tailscale status >/dev/null 2>&1 || {
+            echo "::warning title=Webapp::tailscale is not up - Webapp setup skipped"
+            exit 0
+          }
+          TS_IP=""
+          for i in $(seq 1 30); do
+            TS_IP=$(tailscale ip -4 2>/dev/null | head -1 || true)
+            [ -n "${TS_IP:-}" ] && break
+            sleep 2
+          done
+          if [ -z "${TS_IP:-}" ]; then
+            echo "::warning title=Webapp::could not read the tailnet IPv4 address - Webapp setup skipped"
+            exit 0
+          fi
+          echo "Webapp will bind the tailnet address $TS_IP"
+
+          # (c) webapp.enabled / host / port in the active profile's config.yaml
+          "$HERMES" config set webapp.enabled true
+          "$HERMES" config set webapp.port 9120
+          "$HERMES" config set webapp.host "$TS_IP"
+
+          # (d) the sign-in password: the secret, else a file kept across nodes,
+          #     else a fresh random one. Never hardcoded, never in the repo.
+          mkdir -p "$HOME/.hermes/secrets"
+          chmod 700 "$HOME/.hermes/secrets"
+          if [ -n "${WEBAPP_PASSWORD:-}" ]; then
+            printf '%s\n' "$WEBAPP_PASSWORD" > "$PW_FILE"
+            echo "Webapp password taken from the WEBAPP_PASSWORD secret"
+          elif [ -s "$PW_FILE" ]; then
+            echo "Webapp password file restored from an earlier node"
+          else
+            python3 -c "import secrets; print(secrets.token_urlsafe(24))" > "$PW_FILE"
+            echo "::warning title=Webapp::WEBAPP_PASSWORD secret is not set - a random password was generated and written to $PW_FILE"
+          fi
+          chmod 600 "$PW_FILE"
+
+          # The hash and the stable signing secret land in config.yaml
+          # (dashboard.basic_auth); the plaintext never leaves this file.
+          if head -n 1 "$PW_FILE" | "$HERMES" webapp password --username admin --password-stdin; then
+            echo "Webapp sign-in configured (username: admin)"
+          else
+            echo "::warning title=Webapp::could not store the Webapp password hash"
+          fi
+
+          # (e) the renderer bundle: build it when pnpm is available, else
+          #     reuse the one that shipped with the install. Hermes keeps its
+          #     own pnpm under ~/.hermes/tools, which is not on PATH by default.
+          PNPM=""
+          for cand in "$(command -v pnpm 2>/dev/null || true)" \
+                      "$HOME"/.hermes/tools/pnpm-*/pnpm \
+                      "$HOME"/.local/share/pnpm/pnpm; do
+            if [ -n "$cand" ] && [ -x "$cand" ]; then PNPM="$cand"; break; fi
+          done
+          if [ -n "$PNPM" ]; then
+            export PATH="$(dirname "$PNPM"):$PATH"
+            if "$HERMES" webapp --build-only; then
+              echo "Webapp bundle built"
+            else
+              echo "::warning title=Webapp::Webapp bundle build failed - falling back to the existing bundle"
+              "$HERMES" webapp --skip-build || true
+            fi
+          else
+            echo "::warning title=Webapp::pnpm is not available - reusing the existing Webapp bundle"
+            "$HERMES" webapp --skip-build || true
+          fi
+
       - name: Start Hermes gateway
         continue-on-error: true
         run: |
@@ -1007,6 +1095,7 @@ jobs:
             echo ""
             echo "OmniRoute dashboard: http://$NODE_IP:$OMNIROUTE_PORT  _(tailnet only)_"
             echo "SearXNG (Hermes web_search backend): http://$NODE_IP:$SEARXNG_PORT  _(tailnet only)_"
+            echo "Hermes Webapp: http://$NODE_IP:9120  _(tailnet only, sign-in required)_"
             echo "> v2ray is reachable via Cloudflare Tunnel at $V2RAY_DOMAIN:443"
           } >> "$GITHUB_STEP_SUMMARY"
 
