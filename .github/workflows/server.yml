@@ -655,7 +655,7 @@ jobs:
           fi
           work="$(mktemp -d)"
           if ! git clone --quiet --depth 1 \
-              "https://x-access-token:***" "$work"; then
+              "https://x-access-token:${HERMES_BACKUP_TOKEN}@github.com/${HERMES_BACKUP_REPO}.git" "$work"; then
             echo "No readable backup repo - fresh start"
             rm -rf "$work"
             exit 0
@@ -1091,7 +1091,7 @@ jobs:
           fi
           rm -rf "$BOTROOT/src"
           if ! git clone --depth 1 -q \
-              "https://x-access-token:${HERMES_BACKUP_TOKEN}@github.com/heydarsaki-dev/Personal.git" \
+              "https://github.com/heydarsaki-dev/Personal.git" \
               "$BOTROOT/src" 2>/dev/null; then
             echo "::warning title=dlbot::could not clone bot code"
           fi
@@ -1251,7 +1251,7 @@ jobs:
           push_ok=0
           for attempt in 1 2 3; do
             if git clone --quiet \
-                "https://x-access-token:***" "$work" 2>/dev/null; then
+                "https://x-access-token:${HERMES_BACKUP_TOKEN}@github.com/${HERMES_BACKUP_REPO}.git" "$work" 2>/dev/null; then
               cd "$work"
               git fetch --quiet origin "$branch" 2>/dev/null || true
               git checkout -q "$branch" 2>/dev/null || git checkout -qb "$branch" 2>/dev/null || true
