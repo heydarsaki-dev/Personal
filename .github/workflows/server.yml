@@ -73,6 +73,13 @@ jobs:
       # the stop/backup steps. A cancelled job saves no cache.
       JOB_TIMEOUT_MINUTES: "335"
     steps:
+      - name: Check out workflow scripts
+        uses: actions/checkout@v4
+        with:
+          repository: heydarsaki-dev/Personal
+          path: workflow-repo
+          persist-credentials: false
+
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
@@ -648,29 +655,10 @@ jobs:
       - name: Restore state from backup
         id: restore
         continue-on-error: true
+        env:
+          HERMES_BACKUP_BRANCH: main
         run: |
-          if [ -z "$HERMES_BACKUP_TOKEN" ]; then
-            echo "HERMES_BACKUP_TOKEN not set - starting from scratch"
-            exit 0
-          fi
-          work="$(mktemp -d)"
-          if ! git clone --quiet --depth 1 \
-              "https://x-access-token:${HERMES_BACKUP_TOKEN}@github.com/${HERMES_BACKUP_REPO}.git" "$work"; then
-            echo "No readable backup repo - fresh start"
-            rm -rf "$work"
-            exit 0
-          fi
-          if [ -f "$work/hermes-state.zip" ]; then
-            cp "$work/hermes-state.zip" "$HOME/hermes-restore.zip"
-            echo "RESTORE_ZIP=$HOME/hermes-restore.zip" >> "$GITHUB_ENV"
-          else
-            echo "no backup zip found - starting from scratch"
-          fi
-          if [ -f "$work/omniroute-state.zip" ]; then
-            unzip -oq "$work/omniroute-state.zip" -d "$HOME"
-            chmod 600 "$HOME/.omniroute/.env" 2>/dev/null || true
-          fi
-          rm -rf "$work"
+          bash workflow-repo/.github/scripts/restore_hermes_backup.sh
 
       - name: Cache Hermes runtime
         uses: actions/cache@v4
@@ -1301,76 +1289,12 @@ jobs:
 
       - name: Back up state to GitHub
         if: always()
-        continue-on-error: true
         run: |
           if [ -z "$HERMES_BACKUP_TOKEN" ]; then
-            echo "HERMES_BACKUP_TOKEN not set - skipping backup"
-            exit 0
+            echo "::error title=Backup::HERMES_BACKUP_TOKEN is not set - state not saved"
+            exit 1
           fi
-          stamp=$(date -u +%Y%m%dT%H%M%SZ)
-          out="$RUNNER_TEMP/state-out"
-          rm -rf "$out"; mkdir -p "$out"
-          ok=1
-          if [ -x "$HOME/.local/bin/hermes" ]; then
-            if ! ~/.local/bin/hermes backup -o "$out/hermes-state.zip"; then
-              echo "::warning title=Backup::hermes backup failed"
-              ok=0
-            fi
-          fi
-          if [ -x "$HOME/omniroute-app/node_modules/.bin/omniroute" ] && [ -d "$HOME/.omniroute" ]; then
-            if ! ( cd "$HOME" && zip -qr "$out/omniroute-state.zip" .omniroute -x '.omniroute/logs/*' ); then
-              echo "::warning title=Backup::omniroute backup failed"
-              ok=0
-            fi
-          fi
-          if [ ! -f "$out/hermes-state.zip" ] && [ ! -f "$out/omniroute-state.zip" ]; then
-            echo "no state captured - leaving existing backup untouched"
-            exit 0
-          fi
-          if [ "$ok" != 1 ]; then
-            echo "::warning title=Backup::snapshot failed - keeping previous backup"
-            exit 0
-          fi
-          branch=$(curl -fsSL -H "Authorization: Bearer ${HERMES_BACKUP_TOKEN}" \
-            "https://api.github.com/repos/${HERMES_BACKUP_REPO}" \
-            | jq -r '.default_branch // empty')
-          branch=${branch:-main}
-          work="$RUNNER_TEMP/state-push"
-          rm -rf "$work"
-          push_ok=0
-          for attempt in 1 2 3; do
-            if git clone --quiet \
-                "https://x-access-token:${HERMES_BACKUP_TOKEN}@github.com/${HERMES_BACKUP_REPO}.git" "$work" 2>/dev/null; then
-              cd "$work"
-              git fetch --quiet origin "$branch" 2>/dev/null || true
-              git checkout -q "$branch" 2>/dev/null || git checkout -qb "$branch" 2>/dev/null || true
-              cp "$out"/*.zip ./
-              git add -f ./*.zip
-              if git -c user.name=github-actions -c user.email=github-actions@github.com \
-                  commit -q -m "state ${stamp}" 2>/dev/null; then
-                if git push -q origin "$branch" 2>/dev/null; then
-                  push_ok=1
-                  echo "state (${stamp}) pushed to ${HERMES_BACKUP_REPO}"
-                  break
-                else
-                  echo "push rejected (non-fast-forward); re-cloning and retrying (attempt $attempt)"
-                  cd /
-                  rm -rf "$work"
-                  continue
-                fi
-              else
-                echo "no changes to commit"
-                push_ok=1
-                break
-              fi
-            else
-              echo "clone failed (attempt $attempt)"
-              sleep 2
-            fi
-          done
-          if [ "$push_ok" != 1 ]; then
-            echo "::warning title=Backup::push failed after retries - state not saved"
-          fi
+          bash workflow-repo/.github/scripts/push_hermes_backup.sh workflow-repo/.github/scripts
 
       - name: Prune superseded Hermes environments
         if: always()
