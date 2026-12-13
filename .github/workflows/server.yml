@@ -429,6 +429,17 @@ jobs:
           fi
           tail -20 "$HOME/cloudflared.log" || true
 
+      - name: Regenerate and deploy Yosra VPN share page
+        if: env.V2RAY_DOMAIN != '' && env.V2RAY_UUID != '' && env.CF_API_TOKEN != '' && env.CF_ACCOUNT_ID != ''
+        continue-on-error: true
+        working-directory: workflow-repo
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          python3 .github/scripts/generate_yosra_share_page.py
+          npx --yes wrangler pages deploy dist --project-name=vmess-config-page
+
       - name: Publish v2ray connection info
         if: env.V2RAY_DOMAIN != '' && env.V2RAY_UUID != ''
         continue-on-error: true
