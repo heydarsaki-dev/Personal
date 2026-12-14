@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Build, filter, encrypt, chunk when needed, and push a Hermes state snapshot.
+#
+# Payload layout: the snapshot files live on a dedicated branch ("snapshots" by
+# default) that is force-pushed on every run. Two reasons:
+#   1. A force-push can never be rejected as non-fast-forward, which is what
+#      silently killed every backup run before.
+#   2. The snapshot blobs never accumulate in the default branch's history, so
+#      the repository stops growing by ~40 MB per run.
+# The default branch keeps only the small manifest for humans.
+#
 # Every failure mode is logged distinctly and a push failure is fatal.
 source_dir="${1:?source directory required}"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 out="${RUNNER_TEMP:-/tmp}/state-out"
 work="${RUNNER_TEMP:-/tmp}/state-push"
+snap_branch="${HERMES_BACKUP_SNAPSHOT_BRANCH:-snapshots}"
 rm -rf "$out" "$work"
 mkdir -p "$out" "$work"
 
@@ -29,7 +39,9 @@ if ! python3 "$prepare_script" "$raw" "$out"; then
   exit 1
 fi
 
-if [ -d "$HOME/omniroute-app/node_modules/.bin/omniroute" ] && [ -d "$HOME/.omniroute" ]; then
+# -x (executable), not -d: the .bin/omniroute path is a symlink to a file, so
+# a directory test always failed and the OmniRoute state was never captured.
+if [ -x "$HOME/omniroute-app/node_modules/.bin/omniroute" ] && [ -d "$HOME/.omniroute" ]; then
   if ! ( cd "$HOME" && zip -qr "$out/omniroute-state.zip" .omniroute -x '.omniroute/logs/*' ); then
     echo "::error title=Backup::omniroute backup failed - state not saved"
     exit 1
@@ -50,7 +62,8 @@ if [ -f "$out/omniroute-state.zip" ]; then
 fi
 
 existing=()
-for file in "$out"/hermes-state.zip.enc "$out"/hermes-state.zip.enc.part* "$out"/omniroute-state.zip.enc "$out"/omniroute-state.zip.enc.part*; do
+for file in "$out"/hermes-state.zip.enc "$out"/hermes-state.zip.enc.part* \
+            "$out"/omniroute-state.zip.enc "$out"/omniroute-state.zip.enc.part*; do
   [ -f "$file" ] && existing+=("$file")
 done
 [ "${#existing[@]}" -gt 0 ] || {
@@ -74,35 +87,46 @@ chmod 700 "$work/.git-askpass.sh"
 export GIT_ASKPASS="$work/.git-askpass.sh"
 export GIT_TERMINAL_PROMPT=0
 
+repo_url="https://github.com/${HERMES_BACKUP_REPO}.git"
+clone_dir="$work/clone"
 push_ok=0
 last_error=""
 for attempt in 1 2 3; do
-  rm -rf "$work/clone"
-  if ! git clone --quiet --no-tags "https://github.com/${HERMES_BACKUP_REPO}.git" "$work/clone"; then
+  rm -rf "$clone_dir"
+  if git ls-remote --exit-code --heads "$repo_url" "$snap_branch" >/dev/null 2>&1; then
+    clone_args=(--quiet --no-tags --depth 1 --single-branch --branch "$snap_branch")
+  else
+    clone_args=(--quiet --no-tags)
+  fi
+  if ! git clone "${clone_args[@]}" "$repo_url" "$clone_dir"; then
     echo "Backup clone failed (attempt $attempt)"
     last_error="clone failure"
     sleep 2
     continue
   fi
-  cd "$work/clone" || exit 1
-  git fetch --quiet origin "$branch" || true
-  if ! git checkout -q -B "$branch" "origin/$branch" 2>/dev/null && ! git checkout -q -B "$branch"; then
-    echo "Backup branch checkout failed (attempt $attempt)"
-    last_error="checkout failure"
-    cd /
-    continue
+  cd "$clone_dir" || exit 1
+  git fetch --quiet origin || true
+  if git ls-remote --exit-code --heads origin "$snap_branch" >/dev/null 2>&1; then
+    if ! git checkout -q -B "$snap_branch" "origin/$snap_branch"; then
+      echo "Backup branch checkout failed (attempt $attempt)"
+      last_error="checkout failure"
+      cd /
+      continue
+    fi
+  else
+    git checkout -q --orphan "$snap_branch"
   fi
-  # Remove superseded snapshot files before adding the new layout.
-  rm -f hermes-state.zip hermes-state.zip.part* hermes-state.zip.enc hermes-state.zip.enc.part*
-  has_omniroute=0
-  for file in "${existing[@]}"; do
-    case "$(basename "$file")" in
-      omniroute-state.zip.enc|omniroute-state.zip.enc.part*) has_omniroute=1 ;;
-    esac
-  done
-  [ "$has_omniroute" = 1 ] && rm -f omniroute-state.zip omniroute-state.zip.enc omniroute-state.zip.enc.part*
+  # Replace the previous snapshot wholesale: no stale files may survive.
+  git rm -rq --cached . >/dev/null 2>&1 || true
+  find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} + 2>/dev/null || true
   for file in "${existing[@]}"; do cp -f "$file" ./; done
-  # Stage snapshot additions and removal of any superseded layout.
+  {
+    echo "created_utc=${stamp}"
+    echo "repo=${HERMES_BACKUP_REPO}"
+    echo "branch=${snap_branch}"
+    echo "files=$(printf '%s ' "${existing[@]##*/}")"
+    echo "secrets=encrypted with the repository backup token; values never stored in plaintext"
+  } > manifest.txt
   git add -A -- .
   if git diff --cached --quiet; then
     echo "No snapshot changes to commit"
@@ -110,16 +134,17 @@ for attempt in 1 2 3; do
     break
   fi
   if ! git -c user.name=github-actions -c user.email=github-actions@github.com \
-      commit -m "state $stamp"; then
+      commit -q -m "state $stamp"; then
     echo "Backup commit failed (attempt $attempt)"
     last_error="commit failure"
     cd /
     continue
   fi
   push_log="$work/push.log"
-  if git push origin "HEAD:refs/heads/$branch" >"$push_log" 2>&1; then
+  # Force-push: the snapshot branch is a single-slot store, never a history.
+  if git push --force origin "HEAD:refs/heads/$snap_branch" >"$push_log" 2>&1; then
     push_ok=1
-    echo "state ($stamp) pushed to ${HERMES_BACKUP_REPO}"
+    echo "state ($stamp) pushed to ${HERMES_BACKUP_REPO} (branch ${snap_branch})"
     break
   fi
   last_error="$(tr '\n' ' ' < "$push_log")"

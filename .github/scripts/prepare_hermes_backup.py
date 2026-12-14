@@ -144,25 +144,6 @@ def filter_archive(source: Path, destination: Path) -> dict:
     return report
 
 
-def write_chunks(archive: Path, output_dir: Path) -> list[Path]:
-    for old in output_dir.glob("hermes-state.zip.part*"):
-        old.unlink()
-    parts = []
-    with archive.open("rb") as source:
-        index = 0
-        while True:
-            data = source.read(CHUNK_SIZE)
-            if not data and index:
-                break
-            part = output_dir / f"hermes-state.zip.part{index:03d}"
-            part.write_bytes(data)
-            parts.append(part)
-            index += 1
-            if not data:
-                break
-    return parts
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("source", type=Path)
@@ -170,17 +151,15 @@ def main() -> int:
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     filtered = args.output_dir / "hermes-state.zip"
+    # Always leave a single archive file here. Chunking is the encryption
+    # step's job (it chunks the ciphertext); splitting the plaintext archive
+    # here left no "hermes-state.zip" for the encryptor to read, which made
+    # every backup that grew past the chunk size fail.
+    for old in args.output_dir.glob("hermes-state.zip.part*"):
+        old.unlink()
     report = filter_archive(args.source, filtered)
-    if report["zip_bytes"] <= CHUNK_SIZE:
-        report["chunked"] = False
-        report["parts"] = []
-        (args.output_dir / "backup-report.json").write_text(json.dumps(report, indent=2) + "\n")
-        print(json.dumps(report, indent=2))
-        return 0
-    parts = write_chunks(filtered, args.output_dir)
-    filtered.unlink()
-    report["chunked"] = True
-    report["parts"] = [{"path": part.name, "bytes": part.stat().st_size} for part in parts]
+    report["chunked"] = False
+    report["parts"] = []
     (args.output_dir / "backup-report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     return 0

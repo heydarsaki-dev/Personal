@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Restore the newest Hermes and OmniRoute backups from the private repo.
+#
+# The snapshot payload lives on a dedicated branch ("snapshots" by default)
+# that is force-pushed on every backup run; the default branch may still hold
+# older snapshots, so it is used as a fallback.
 # Supports encrypted single files, encrypted chunks, and legacy plain zips.
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -20,14 +24,37 @@ esac
 SH
 chmod 700 "$work/.git-askpass.sh"
 
-if ! GIT_ASKPASS="$work/.git-askpass.sh" GIT_TERMINAL_PROMPT=0 \
-    git clone --quiet --depth 1 --branch "${HERMES_BACKUP_BRANCH:-main}" \
-    "https://github.com/${HERMES_BACKUP_REPO}.git" "$work/clone"; then
+repo_url="https://github.com/${HERMES_BACKUP_REPO}.git"
+snap_branch="${HERMES_BACKUP_SNAPSHOT_BRANCH:-snapshots}"
+default_branch="${HERMES_BACKUP_BRANCH:-main}"
+
+clone_repo() {
+  local branch="$1" dest="$2"
+  # GIT_ASKPASS must be exported here too: `git ls-remote` authenticates too,
+  # and an unauthenticated ls-remote makes a readable private repo look absent.
+  if GIT_ASKPASS="$work/.git-askpass.sh" GIT_TERMINAL_PROMPT=0 \
+      git ls-remote --exit-code --heads "$repo_url" "$branch" >/dev/null 2>&1; then
+    GIT_ASKPASS="$work/.git-askpass.sh" GIT_TERMINAL_PROMPT=0 \
+      git clone --quiet --depth 1 --branch "$branch" "$repo_url" "$dest"
+  else
+    return 2
+  fi
+}
+
+repo=""
+for candidate in "$snap_branch" "$default_branch"; do
+  rm -rf "$work/clone"
+  if clone_repo "$candidate" "$work/clone"; then
+    repo="$work/clone"
+    echo "Restoring from backup branch: $candidate"
+    break
+  fi
+done
+rm -f "$work/.git-askpass.sh"
+if [ -z "$repo" ]; then
   echo "No readable backup repo - fresh start"
   exit 0
 fi
-rm -f "$work/.git-askpass.sh"
-repo="$work/clone"
 
 # restore_encrypted_or_plain <base name> <destination zip>
 restore_archive() {
